@@ -1,8 +1,15 @@
-use flight_recorder::{FlightError, Manifest, query::Recording};
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
+use cap_std::{
+    ambient_authority,
+    fs::{Dir, OpenOptions},
+};
+use flight_recorder::{BundleFiles, FlightError, Manifest, query::Recording};
 use std::{
     collections::HashSet,
-    fs, io,
+    fs::File,
+    io,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 use thiserror::Error;
 
@@ -20,33 +27,91 @@ pub(crate) enum AccessError {
     InvalidBundle,
 }
 
-pub(crate) struct BundlePath {
-    root: PathBuf,
-    pub(crate) path: PathBuf,
+fn invalid_path() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid flight path")
 }
 
-impl BundlePath {
-    pub(crate) fn file(&self, relative: impl AsRef<Path>) -> Result<bool, AccessError> {
-        let relative = relative.as_ref();
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
+/// Start at the filesystem root. Each open pins a directory before resolving its child.
+fn open_root(absolute: &Path) -> io::Result<Dir> {
+    let base = absolute
+        .ancestors()
+        .last()
+        .filter(|path| path.has_root())
+        .ok_or_else(invalid_path)?;
+    let mut dir = Dir::open_ambient_dir(base, ambient_authority())?;
+    for part in absolute
+        .strip_prefix(base)
+        .map_err(|_| invalid_path())?
+        .components()
+    {
+        let Component::Normal(name) = part else {
+            return Err(invalid_path());
+        };
+        dir = dir.open_dir_nofollow(name)?;
+    }
+    Ok(dir)
+}
+
+struct Store {
+    configured: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+impl Store {
+    fn open(&self) -> Result<Option<Dir>, AccessError> {
+        match open_root(&self.configured) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn locate(&self, root: &Arc<Dir>, id: &str) -> Result<Option<Bundle>, AccessError> {
+        let path = self.configured.join(id);
+        let source = BundlePath {
+            store: Arc::clone(root),
+            id: id.to_owned(),
+            path,
+        };
+        let manifest = match Manifest::read(&source) {
+            Ok(manifest) if manifest.flight_id == id => manifest,
+            Err(FlightError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err(AccessError::InvalidBundle),
+        };
+        let canonical_root = match &self.canonical {
+            Some(path) => path.clone(),
+            None => self.configured.canonicalize()?,
+        };
+        if !source.path.canonicalize()?.starts_with(canonical_root) {
             return Err(AccessError::UnsafePath);
         }
-        Ok(confined(&self.root, &self.path.join(relative), false)?.is_some())
+        Ok(Some(Bundle { source, manifest }))
     }
+}
 
-    pub(crate) fn check_recording(&self) -> Result<(), AccessError> {
-        if !self.file("events.jsonl")? {
-            return Err(AccessError::InvalidBundle);
+pub(crate) struct BundlePath {
+    store: Arc<Dir>,
+    id: String,
+    path: PathBuf,
+}
+
+impl BundleFiles for BundlePath {
+    fn open_file(&self, relative: &Path) -> io::Result<File> {
+        let mut dir = self.store.open_dir_nofollow(&self.id)?;
+        let mut parts = relative.components().peekable();
+        while let Some(Component::Normal(name)) = parts.next() {
+            if parts.peek().is_none() {
+                let mut options = OpenOptions::new();
+                options.read(true).follow(FollowSymlinks::No).nonblock(true);
+                let file = dir.open_with(name, &options)?.into_std();
+                if file.metadata()?.is_file() {
+                    return Ok(file);
+                }
+                break;
+            }
+            dir = dir.open_dir_nofollow(name)?;
         }
-        self.file("terminal.cast")?;
-        Ok(())
-    }
-
-    pub(crate) fn subdirectory(&self, name: &str) -> Result<bool, AccessError> {
-        Ok(confined(&self.root, &self.path.join(name), true)?.is_some())
+        Err(invalid_path())
     }
 }
 
@@ -57,47 +122,56 @@ pub(crate) struct Bundle {
 
 impl Bundle {
     pub(crate) fn recording(self) -> Result<(BundlePath, Recording), FlightError> {
-        self.source
-            .check_recording()
-            .map_err(|_| FlightError::Invalid("invalid or unreadable flight bundle"))?;
-        let recording = Recording::open(self.source.path.clone(), self.manifest)?;
+        let recording =
+            Recording::from_files(self.source.path.clone(), self.manifest, &self.source)?;
         Ok((self.source, recording))
     }
 }
 
-pub(crate) struct Roots(Vec<PathBuf>);
+pub(crate) struct Roots(Vec<Store>);
 
 impl Roots {
     pub(crate) fn new(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self, AccessError> {
         let mut roots = Vec::new();
-        for root in paths {
-            let absolute = std::path::absolute(root)?;
-            if absolute
+        let mut seen = HashSet::new();
+        for path in paths {
+            let configured = std::path::absolute(path)?;
+            if configured
                 .components()
                 .any(|part| part == Component::ParentDir)
             {
                 return Err(AccessError::UnsafePath);
             }
-            let root = checked(&absolute, true)?.unwrap_or(absolute);
-            if !roots.contains(&root) {
-                roots.push(root);
+            if seen.insert(configured.clone()) {
+                let mut store = Store {
+                    configured,
+                    canonical: None,
+                };
+                if store.open()?.is_some() {
+                    store.canonical = Some(store.configured.canonicalize()?);
+                }
+                roots.push(store);
             }
         }
         Ok(Self(roots))
     }
 
-    pub(crate) fn paths(&self) -> &[PathBuf] {
-        &self.0
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.0
+            .iter()
+            .map(|store| store.configured.clone())
+            .collect()
     }
 
     pub(crate) fn newest(&self) -> Result<Vec<Bundle>, AccessError> {
         let mut seen = HashSet::new();
         let mut found = Vec::new();
-        for root in &self.0 {
-            let Some(root) = checked(root, true)? else {
+        for store in &self.0 {
+            let Some(dir) = store.open()? else {
                 continue;
             };
-            for entry in fs::read_dir(&root)? {
+            let dir = Arc::new(dir);
+            for entry in dir.entries()? {
                 let entry = entry?;
                 let name = entry.file_name();
                 let Some(id) = name.to_str().filter(|s| valid_hex(s, 32)) else {
@@ -105,7 +179,7 @@ impl Roots {
                 };
                 if !seen.contains(id)
                     && entry.file_type()?.is_dir()
-                    && let Ok(Some(bundle)) = locate(&root, id)
+                    && let Ok(Some(bundle)) = store.locate(&dir, id)
                 {
                     seen.insert(id.to_owned());
                     found.push(bundle);
@@ -133,11 +207,11 @@ impl Roots {
             return Err(AccessError::InvalidId);
         }
         let mut failure = AccessError::Missing;
-        for root in &self.0 {
-            let Some(root) = checked(root, true)? else {
+        for store in &self.0 {
+            let Some(dir) = store.open()? else {
                 continue;
             };
-            match locate(&root, id) {
+            match store.locate(&Arc::new(dir), id) {
                 Ok(Some(bundle)) => return Ok(bundle),
                 Ok(None) => {}
                 Err(error) => failure = error,
@@ -147,57 +221,42 @@ impl Roots {
     }
 }
 
-fn locate(root: &Path, id: &str) -> Result<Option<Bundle>, AccessError> {
-    let Some(path) = confined(root, &root.join(id), true)? else {
-        return Ok(None);
-    };
-    if confined(root, &path.join("manifest.json"), false)?.is_none() {
-        return Ok(None);
-    }
-    let manifest = Manifest::read(&path).map_err(|_| AccessError::InvalidBundle)?;
-    if manifest.flight_id != id {
-        return Err(AccessError::InvalidBundle);
-    }
-    Ok(Some(Bundle {
-        source: BundlePath {
-            root: root.to_owned(),
-            path,
-        },
-        manifest,
-    }))
-}
-
 pub(crate) fn valid_hex(input: &str, length: usize) -> bool {
     input.len() == length && input.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn confined(root: &Path, path: &Path, directory: bool) -> Result<Option<PathBuf>, AccessError> {
-    let actual = checked(path, directory)?;
-    if actual.as_ref().is_some_and(|p| !p.starts_with(root)) {
-        return Err(AccessError::UnsafePath);
-    }
-    Ok(actual)
-}
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use flight_recorder::{FlightConfig, FlightWriter};
+    use std::{fs, io::Read, os::unix::fs::symlink};
 
-fn checked(path: &Path, directory: bool) -> Result<Option<PathBuf>, AccessError> {
-    let ancestors: Vec<_> = path
-        .ancestors()
-        .filter(|ancestor| ancestor.has_root())
-        .collect();
-    for ancestor in ancestors.into_iter().rev() {
-        let file_type = match ancestor.symlink_metadata() {
-            Ok(metadata) => metadata.file_type(),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let expected = if directory || ancestor != path {
-            file_type.is_dir()
-        } else {
-            file_type.is_file()
-        };
-        if !expected || file_type.is_symlink() {
-            return Err(AccessError::UnsafePath);
-        }
+    #[test]
+    fn selected_bundle_reads_from_the_open_store_after_directory_rotation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = tmp.path().canonicalize().unwrap();
+        let store = parent.join("store");
+        let writer = FlightWriter::open(&store, FlightConfig::default());
+        let id = writer.id().unwrap().to_owned();
+        writer.finish(0).unwrap();
+        let roots = Roots::new([store.clone()]).unwrap();
+        let selected = roots.find(Some(&id)).unwrap();
+        let name = Path::new("events.jsonl");
+        fs::write(store.join(&id).join(name), "first store").unwrap();
+        fs::rename(&store, parent.join("rotated")).unwrap();
+        let replacement = parent.join("replacement");
+        fs::create_dir_all(replacement.join(&id)).unwrap();
+        fs::write(replacement.join(&id).join(name), "second store").unwrap();
+        symlink(replacement, &store).unwrap();
+
+        let mut content = String::new();
+        selected
+            .source
+            .open_file(name)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "first store");
+        assert!(roots.find(Some(&id)).is_err());
     }
-    Ok(Some(path.canonicalize()?))
 }

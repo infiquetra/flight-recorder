@@ -1,7 +1,7 @@
-use crate::confinement::{AccessError, Bundle, BundlePath, Roots, valid_hex};
+use crate::confinement::{AccessError, Bundle, Roots, valid_hex};
 use flight_recorder::{
     FlightError, ScreenSnapshot,
-    query::{self, Anchor, Recording, Window},
+    query::{self, Anchor, Window},
     scrub,
 };
 use flight_sql::{
@@ -165,9 +165,7 @@ fn list(roots: &Roots, args: ListArgs) -> Result<Value, ToolError> {
 
 fn summary(roots: &Roots, args: SummaryArgs) -> Result<Value, ToolError> {
     let Bundle { source, manifest } = roots.find(args.flight_id.as_deref())?;
-    source.check_recording()?;
-    source.file(".active.lock")?;
-    let mut result = query::summary(&source.path, &manifest)?;
+    let mut result = query::summary(&source, &manifest)?;
     result["app_name"] = manifest.app_name.into();
     result["app_version"] = manifest.app_version.into();
     Ok(result)
@@ -204,38 +202,8 @@ fn causal(roots: &Roots, args: CausalArgs) -> Result<Value, ToolError> {
     };
     let (source, recording) = roots.find(args.flight_id.as_deref())?.recording()?;
     let indices = recording.focused_window(&window, anchor)?;
-    check_attachments(
-        &source,
-        &recording,
-        &indices[..indices.len().min(max_tokens * 4)],
-    )?;
-    let report = query::report(&recording, &indices, max_tokens, true)?;
+    let report = query::report_from(&source, &recording, &indices, max_tokens, true)?;
     Ok(serde_json::from_str(&report)?)
-}
-
-fn check_attachments(
-    source: &BundlePath,
-    recording: &Recording,
-    indices: &[usize],
-) -> Result<(), AccessError> {
-    let snapshots = source.subdirectory("snapshots")?;
-    for &index in indices {
-        let event = &recording.events[index];
-        if snapshots {
-            let seq = event
-                .attrs
-                .get("snapshot_seq")
-                .and_then(Value::as_u64)
-                .unwrap_or(event.seq);
-            source.file(format!("snapshots/{seq}.json.gz"))?;
-        }
-        for digest in event.blob_refs.iter().take(4) {
-            if !valid_hex(digest, 64) || !source.file(format!("blobs/{digest}"))? {
-                return Err(AccessError::InvalidBundle);
-            }
-        }
-    }
-    Ok(())
 }
 
 fn sql(roots: &Roots, args: SqlArgs) -> Result<Value, ToolError> {
@@ -262,7 +230,7 @@ fn sql(roots: &Roots, args: SqlArgs) -> Result<Value, ToolError> {
     let recordings = bundles
         .into_iter()
         .map(|bundle| bundle.recording().map(|(_, recording)| recording));
-    let mut index = FlightIndex::build(recordings, roots.paths())?;
+    let mut index = FlightIndex::build(recordings, &roots.paths())?;
     Ok(serde_json::to_value(index.query(&args.sql, options)?)?)
 }
 
@@ -287,13 +255,7 @@ fn snapshot(roots: &Roots, args: SnapshotArgs) -> Result<Value, ToolError> {
         "max_bytes must be between 1 and 262144",
     )?;
     let bundle = roots.find(Some(&args.flight_id))?;
-    if !bundle
-        .source
-        .file(format!("snapshots/{}.json.gz", args.seq))?
-    {
-        return Err(ToolError::Unavailable("snapshot not found"));
-    }
-    let snapshot = scrub::read_snapshot(&bundle.source.path, args.seq)?
+    let snapshot = scrub::read_snapshot(&bundle.source, args.seq)?
         .ok_or(ToolError::Unavailable("snapshot not found"))?;
     snapshot_page(&args, &snapshot, max_bytes)
 }
@@ -357,10 +319,7 @@ fn blob(roots: &Roots, args: BlobArgs) -> Result<Value, ToolError> {
     }
     let digest = args.digest.to_ascii_lowercase();
     let bundle = roots.find(Some(&args.flight_id))?;
-    if !bundle.source.file(format!("blobs/{digest}"))? {
-        return Err(ToolError::Unavailable("blob not found"));
-    }
-    let data = scrub::read_blob(&bundle.source.path, &digest)?;
+    let data = scrub::read_blob(&bundle.source, &digest)?;
     let offset = usize::try_from(args.offset)
         .ok()
         .filter(|&offset| offset <= data.len())
