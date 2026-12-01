@@ -567,35 +567,78 @@ fn brief(e: &EventRecord) -> Value {
 }
 
 fn read_events(dir: &(impl BundleFiles + ?Sized)) -> Result<(Vec<EventRecord>, bool)> {
+    let mut batches = EventBatches::open(dir)?;
     let mut events = Vec::new();
-    let file = dir.open_file(Path::new("events.jsonl"))?;
-    let truncated = if file.metadata()?.len() < 1024 * 1024 {
-        scan(file, |row| events.push(row))?
-    } else {
-        read_large_log(file, &mut events)?
-    };
-    let cast_truncated = scan_cast(dir, |_| {})?;
-    Ok((events, truncated || cast_truncated))
+    for batch in &mut batches {
+        events.extend(batch?);
+    }
+    Ok((events, batches.truncated_tail()))
 }
 
-// Keep at most one batch of input bytes plus its last complete line. A recording
-// retains decoded rows in order so causal and turn queries can use their indices.
-fn read_large_log(file: File, events: &mut Vec<EventRecord>) -> Result<bool> {
-    const BATCH: usize = 8 * 1024 * 1024;
-    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    let mut reader = BufReader::new(file);
-    let mut bytes = Vec::with_capacity(BATCH);
-    loop {
-        bytes.clear();
-        (&mut reader).take(BATCH as u64).read_to_end(&mut bytes)?;
-        if !bytes.ends_with(b"\n") {
-            reader.read_until(b'\n', &mut bytes)?;
+/// Ordered event batches for readers that can consume and release rows as they go.
+pub struct EventBatches {
+    reader: BufReader<File>,
+    bytes: Vec<u8>,
+    workers: usize,
+    finished: bool,
+    truncated: bool,
+}
+
+impl EventBatches {
+    const BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+    pub fn open(source: &(impl BundleFiles + ?Sized)) -> Result<Self> {
+        let file = source.open_file(Path::new("events.jsonl"))?;
+        let capacity = file.metadata()?.len().min(Self::BATCH_BYTES as u64) as usize;
+        Ok(Self {
+            reader: BufReader::new(file),
+            bytes: Vec::with_capacity(capacity),
+            workers: thread::available_parallelism().map_or(1, |n| n.get().min(8)),
+            finished: false,
+            truncated: scan_cast(source, |_| {})?,
+        })
+    }
+
+    /// After iteration, includes incomplete final rows in either event or cast stream.
+    pub fn truncated_tail(&self) -> bool {
+        self.truncated
+    }
+
+    fn next_batch(&mut self) -> Result<Vec<EventRecord>> {
+        self.bytes.clear();
+        (&mut self.reader)
+            .take(Self::BATCH_BYTES as u64)
+            .read_to_end(&mut self.bytes)?;
+        if !self.bytes.ends_with(b"\n") {
+            self.reader.read_until(b'\n', &mut self.bytes)?;
         }
-        let at_end = reader.fill_buf()?.is_empty();
-        let truncated = parse_batch(&bytes, workers, at_end, events)?;
-        if at_end {
-            return Ok(truncated);
+        self.finished = self.reader.fill_buf()?.is_empty();
+        let mut rows = Vec::new();
+        let truncated = if self.bytes.len() <= 256 * 1024 {
+            let (small, truncated) = parse_event_lines(&self.bytes, self.finished)?;
+            rows = small;
+            truncated
+        } else {
+            parse_batch(&self.bytes, self.workers, self.finished, &mut rows)?
+        };
+        self.truncated |= truncated;
+        Ok(rows)
+    }
+}
+
+impl Iterator for EventBatches {
+    type Item = Result<Vec<EventRecord>>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
         }
+        let result = self.next_batch();
+        match &result {
+            Ok(rows) if rows.is_empty() && self.finished => return None,
+            Err(_) => self.finished = true,
+            _ => {}
+        }
+        Some(result)
     }
 }
 
