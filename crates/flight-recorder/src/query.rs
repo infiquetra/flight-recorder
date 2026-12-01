@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, TryLockError},
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -568,11 +568,87 @@ fn brief(e: &EventRecord) -> Value {
 
 fn read_events(dir: &(impl BundleFiles + ?Sized)) -> Result<(Vec<EventRecord>, bool)> {
     let mut events = Vec::new();
-    let truncated = scan(dir.open_file(Path::new("events.jsonl"))?, |row| {
-        events.push(row)
-    })?;
+    let file = dir.open_file(Path::new("events.jsonl"))?;
+    let truncated = if file.metadata()?.len() < 1024 * 1024 {
+        scan(file, |row| events.push(row))?
+    } else {
+        read_large_log(file, &mut events)?
+    };
     let cast_truncated = scan_cast(dir, |_| {})?;
     Ok((events, truncated || cast_truncated))
+}
+
+// Keep at most one batch of input bytes plus its last complete line. A recording
+// retains decoded rows in order so causal and turn queries can use their indices.
+fn read_large_log(file: File, events: &mut Vec<EventRecord>) -> Result<bool> {
+    const BATCH: usize = 8 * 1024 * 1024;
+    let workers = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::with_capacity(BATCH);
+    loop {
+        bytes.clear();
+        (&mut reader).take(BATCH as u64).read_to_end(&mut bytes)?;
+        if !bytes.ends_with(b"\n") {
+            reader.read_until(b'\n', &mut bytes)?;
+        }
+        let at_end = reader.fill_buf()?.is_empty();
+        let truncated = parse_batch(&bytes, workers, at_end, events)?;
+        if at_end {
+            return Ok(truncated);
+        }
+    }
+}
+
+fn parse_batch(
+    bytes: &[u8],
+    workers: usize,
+    at_end: bool,
+    events: &mut Vec<EventRecord>,
+) -> Result<bool> {
+    thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        let mut rest = bytes;
+        let width = bytes.len().div_ceil(workers).max(512 * 1024);
+        while rest.len() > width {
+            let Some(newline) = rest[width..].iter().position(|b| *b == b'\n') else {
+                break;
+            };
+            let (chunk, tail) = rest.split_at(width + newline + 1);
+            if tail.is_empty() {
+                break;
+            }
+            jobs.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || parse_event_lines(chunk, false))?,
+            );
+            rest = tail;
+        }
+        let (last, truncated) = parse_event_lines(rest, at_end)?;
+        for job in jobs {
+            let (rows, _) = job
+                .join()
+                .map_err(|_| FlightError::Invalid("event reader stopped"))??;
+            events.extend(rows);
+        }
+        events.extend(last);
+        Ok(truncated)
+    })
+}
+
+fn parse_event_lines(bytes: &[u8], at_end: bool) -> Result<(Vec<EventRecord>, bool)> {
+    let mut events = Vec::new();
+    let mut lines = bytes.split_inclusive(|b| *b == b'\n').peekable();
+    while let Some(line) = lines.next() {
+        if !line.ends_with(b"\n") {
+            return Ok((events, true));
+        }
+        match serde_json::from_slice(line) {
+            Ok(row) => events.push(row),
+            Err(_) if at_end && lines.peek().is_none() => return Ok((events, true)),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((events, false))
 }
 
 fn details(dir: &(impl BundleFiles + ?Sized), e: &EventRecord) -> Result<Value> {

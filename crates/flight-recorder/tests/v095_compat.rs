@@ -128,6 +128,45 @@ struct Harness {
     fail: bool,
 }
 
+#[test]
+fn large_log_preserves_order_and_recovers_only_the_final_incomplete_row() {
+    use std::io::{BufWriter, Write};
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("events.jsonl");
+    let mut file = BufWriter::new(fs::File::create(&log).unwrap());
+    let mut row = event(1, "input.key");
+    row.attrs["body"] = "x".repeat(2048).into();
+    for seq in 1..=5000 {
+        row.seq = seq;
+        serde_json::to_writer(&mut file, &row).unwrap();
+        file.write_all(b"\n").unwrap();
+    }
+    let open = || {
+        query::Recording::open(
+            tmp.path().to_owned(),
+            serde_json::from_value(legacy_manifest()).unwrap(),
+        )
+    };
+    file.write_all(b"{").unwrap();
+    file.flush().unwrap();
+    let recovered = open().unwrap();
+    assert!(recovered.truncated_tail);
+    assert_eq!(recovered.events.len(), 5000);
+    assert!(
+        recovered
+            .events
+            .iter()
+            .zip(1..)
+            .all(|(e, seq)| e.seq == seq)
+    );
+    file.write_all(b"\n").unwrap();
+    file.flush().unwrap();
+    assert!(open().unwrap().truncated_tail);
+    file.write_all(b"{}\n").unwrap();
+    file.flush().unwrap();
+    assert!(open().is_err());
+}
+
 impl fixture::FixtureHarness for Harness {
     fn emit(&self, plan: &fixture::FixturePlan, dir: &Path) -> Result<(), FlightError> {
         assert_eq!(plan.script["version"], 1);
