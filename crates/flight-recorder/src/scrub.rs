@@ -429,7 +429,17 @@ pub fn read_blob(
     source: &(impl BundleFiles + ?Sized),
     digest: &str,
 ) -> Result<Vec<u8>, FlightError> {
-    blobs::read_from(source, Path::new("blobs"), digest)
+    Ok(read_blob_range(source, digest, 0, usize::MAX)?.bytes)
+}
+
+/// Verify the entire attachment, retaining only the requested bytes.
+pub fn read_blob_range(
+    source: &(impl BundleFiles + ?Sized),
+    digest: &str,
+    offset: u64,
+    limit: usize,
+) -> Result<blobs::BlobRange, FlightError> {
+    blobs::read_range(source, Path::new("blobs"), digest, offset, limit)
 }
 
 pub fn read_snapshot(

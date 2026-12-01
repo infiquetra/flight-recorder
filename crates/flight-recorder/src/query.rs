@@ -664,8 +664,8 @@ fn details(dir: &(impl BundleFiles + ?Sized), e: &EventRecord) -> Result<Value> 
     if !e.blob_refs.is_empty() {
         let mut previews = vec![];
         for id in e.blob_refs.iter().take(4) {
-            let bytes = scrub::read_blob(dir, id)?;
-            previews.push(String::from_utf8_lossy(&bytes[..bytes.len().min(512)]).into_owned());
+            let preview = scrub::read_blob_range(dir, id, 0, 512)?;
+            previews.push(String::from_utf8_lossy(&preview.bytes).into_owned());
         }
         row["blob_previews"] = json!(previews);
     }

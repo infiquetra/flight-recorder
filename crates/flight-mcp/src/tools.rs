@@ -319,16 +319,12 @@ fn blob(roots: &Roots, args: BlobArgs) -> Result<Value, ToolError> {
     }
     let digest = args.digest.to_ascii_lowercase();
     let bundle = roots.find(Some(&args.flight_id))?;
-    let data = scrub::read_blob(&bundle.source, &digest)?;
-    let offset = usize::try_from(args.offset)
-        .ok()
-        .filter(|&offset| offset <= data.len())
-        .ok_or(ToolError::Arguments("offset exceeds blob length"))?;
-    let end = offset.saturating_add(max_bytes).min(data.len());
+    let page = scrub::read_blob_range(&bundle.source, &digest, args.offset, max_bytes)?;
+    let end = args.offset + page.bytes.len() as u64;
     Ok(json!({
-        "flight_id": args.flight_id, "digest": digest, "offset": offset,
-        "size_bytes": data.len(), "length": end - offset, "encoding": "hex",
-        "data": hex::encode(&data[offset..end]), "truncated": end < data.len(),
+        "flight_id": args.flight_id, "digest": digest, "offset": args.offset,
+        "size_bytes": page.total_bytes, "length": page.bytes.len(), "encoding": "hex",
+        "data": hex::encode(page.bytes), "truncated": end < page.total_bytes,
     }))
 }
 

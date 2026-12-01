@@ -14,25 +14,50 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 pub fn read(dir: &Path, id: &str) -> Result<Vec<u8>, FlightError> {
-    read_from(dir, Path::new(""), id)
+    Ok(read_range(dir, Path::new(""), id, 0, usize::MAX)?.bytes)
 }
 
-pub(crate) fn read_from(
+pub struct BlobRange {
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+}
+
+pub(crate) fn read_range(
     source: &(impl BundleFiles + ?Sized),
     directory: &Path,
     id: &str,
-) -> Result<Vec<u8>, FlightError> {
+    offset: u64,
+    limit: usize,
+) -> Result<BlobRange, FlightError> {
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(FlightError::Invalid("invalid blob digest"));
     }
+    let mut file = source.open_file(&directory.join(id))?;
+    let mut hash = Sha256::new();
+    let mut total_bytes = 0u64;
     let mut bytes = Vec::new();
-    source
-        .open_file(&directory.join(id))?
-        .read_to_end(&mut bytes)?;
-    if digest(&bytes) != id {
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let n = match file.read(&mut buffer) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+        let start = offset.saturating_sub(total_bytes).min(n as u64) as usize;
+        let take = (n - start).min(limit - bytes.len());
+        bytes.extend_from_slice(&buffer[start..start + take]);
+        total_bytes += n as u64;
+    }
+    if hex::encode(hash.finalize()) != id {
         return Err(FlightError::Invalid("blob checksum mismatch"));
     }
-    Ok(bytes)
+    if offset > total_bytes {
+        return Err(FlightError::Invalid("offset exceeds blob length"));
+    }
+    Ok(BlobRange { bytes, total_bytes })
 }
 
 pub fn store(dir: &Path, blob: &RedactedBlob) -> Result<String, FlightError> {
