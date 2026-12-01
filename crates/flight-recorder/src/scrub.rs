@@ -1,12 +1,12 @@
 //! Portable exports of a locally recorded flight.
 
-use crate::{EventRecord, FlightError, Manifest, ScreenSnapshot, blobs, redact};
+use crate::{BundleFiles, EventRecord, FlightError, Manifest, ScreenSnapshot, blobs, redact};
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs,
     io::{ErrorKind, Write},
     path::Path,
 };
@@ -425,30 +425,22 @@ fn read_attachments(
     })
 }
 
-pub fn read_blob(source: &Path, digest: &str) -> Result<Vec<u8>, FlightError> {
-    if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(FlightError::Invalid("invalid blob digest"));
-    }
-    let dir = source.join("blobs");
-    if !fs::symlink_metadata(&dir)?.is_dir() || !fs::symlink_metadata(dir.join(digest))?.is_file() {
-        return Err(FlightError::Invalid("flight blob is not a regular file"));
-    }
-    blobs::read(&dir, digest)
+pub fn read_blob(
+    source: &(impl BundleFiles + ?Sized),
+    digest: &str,
+) -> Result<Vec<u8>, FlightError> {
+    blobs::read_from(source, Path::new("blobs"), digest)
 }
 
-pub fn read_snapshot(source: &Path, seq: u64) -> Result<Option<ScreenSnapshot>, FlightError> {
-    let dir = source.join("snapshots");
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => {}
+pub fn read_snapshot(
+    source: &(impl BundleFiles + ?Sized),
+    seq: u64,
+) -> Result<Option<ScreenSnapshot>, FlightError> {
+    let file = match source.open_file(&Path::new("snapshots").join(format!("{seq}.json.gz"))) {
+        Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
-        Ok(_) => return Err(FlightError::Invalid("invalid flight snapshots directory")),
-    }
-    let path = dir.join(format!("{seq}.json.gz"));
-    if !regular_file(&path)? {
-        return Ok(None);
-    }
-    let file = File::open(path)?;
+    };
     let snapshot: ScreenSnapshot = serde_json::from_reader(GzDecoder::new(file))?;
     Ok(Some(snapshot.scrub()))
 }

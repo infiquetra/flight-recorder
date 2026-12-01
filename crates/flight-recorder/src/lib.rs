@@ -13,7 +13,7 @@ pub mod scrub;
 pub mod snapshot;
 pub mod writer;
 
-pub use bundle::{FlightConfig, FlightMode, Geometry, Manifest, PinReason};
+pub use bundle::{BundleFiles, FlightConfig, FlightMode, Geometry, Manifest, PinReason};
 pub use cast::CastEvent;
 pub use event::{Event, EventRecord, FlightRedactor, RedactedBlob, RedactedEvent, Severity};
 pub use ring::{RingPolicy, RingReport};

@@ -1,5 +1,5 @@
 //! Local Flight Bundle v1 inspection. Readers never create locks or files.
-use crate::{EventRecord, FlightError, Manifest, RingPolicy, Severity, bundle, scrub};
+use crate::{BundleFiles, EventRecord, FlightError, Manifest, RingPolicy, Severity, bundle, scrub};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -81,9 +81,8 @@ enum Lock {
     Available(File),
 }
 
-fn lock(dir: &Path, exclusive: bool) -> Result<Lock> {
-    let path = dir.join(".active.lock");
-    let lock = match check_file(&path).and_then(|()| File::open(path)) {
+fn lock(dir: &(impl BundleFiles + ?Sized), exclusive: bool) -> Result<Lock> {
+    let lock = match dir.open_file(Path::new(".active.lock")) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Lock::Missing),
         Err(e) => return Err(e.into()),
@@ -179,9 +178,8 @@ pub fn purge(
 }
 
 /// A missing newline is an uncommitted record, even when its prefix parses as JSON.
-fn scan<T: DeserializeOwned>(path: &Path, mut consume: impl FnMut(T)) -> Result<bool> {
-    check_file(path)?;
-    let mut reader = BufReader::new(File::open(path)?);
+fn scan<T: DeserializeOwned>(file: File, mut consume: impl FnMut(T)) -> Result<bool> {
+    let mut reader = BufReader::new(file);
     let mut buf = vec![];
     loop {
         buf.clear();
@@ -223,10 +221,11 @@ impl TryFrom<Value> for CastRow {
     }
 }
 
-fn scan_cast(source: &Path, mut consume: impl FnMut(Value)) -> Result<bool> {
-    match scan(&source.join("terminal.cast"), |CastRow(row)| consume(row)) {
-        Err(FlightError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        result => result,
+fn scan_cast(source: &(impl BundleFiles + ?Sized), mut consume: impl FnMut(Value)) -> Result<bool> {
+    match source.open_file(Path::new("terminal.cast")) {
+        Ok(file) => scan(file, |CastRow(row)| consume(row)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -269,29 +268,32 @@ fn is_error(e: &EventRecord) -> bool {
         || e.attrs.get("error_kind").is_some()
 }
 
-pub fn summary(dir: &Path, m: &Manifest) -> Result<Value> {
+pub fn summary(dir: &(impl BundleFiles + ?Sized), m: &Manifest) -> Result<Value> {
     let mut first = Value::Null;
     let mut mark = Value::Null;
     let mut count = 0u64;
-    let truncated = scan(&dir.join("events.jsonl"), |e: EventRecord| {
-        count += 1;
-        let highlight = || {
-            let mut row = brief(&e);
-            if let Some(text) = ["message", "note", "error_kind"]
-                .into_iter()
-                .find_map(|k| e.attrs.get(k)?.as_str())
-            {
-                row["highlight"] = json!(text.chars().take(96).collect::<String>());
+    let truncated = scan(
+        dir.open_file(Path::new("events.jsonl"))?,
+        |e: EventRecord| {
+            count += 1;
+            let highlight = || {
+                let mut row = brief(&e);
+                if let Some(text) = ["message", "note", "error_kind"]
+                    .into_iter()
+                    .find_map(|k| e.attrs.get(k)?.as_str())
+                {
+                    row["highlight"] = json!(text.chars().take(96).collect::<String>());
+                }
+                row
+            };
+            if Some(e.seq) == m.first_error_seq || (first.is_null() && is_error(&e)) {
+                first = highlight();
             }
-            row
-        };
-        if Some(e.seq) == m.first_error_seq || (first.is_null() && is_error(&e)) {
-            first = highlight();
-        }
-        if is_mark(&e) || m.marks.contains(&e.seq) {
-            mark = highlight();
-        }
-    })?;
+            if is_mark(&e) || m.marks.contains(&e.seq) {
+                mark = highlight();
+            }
+        },
+    )?;
     let cast_truncated = scan_cast(dir, |_| {})?;
     let mut value = index_row(m, matches!(lock(dir, false)?, Lock::Active));
     value["event_count"] = json!(count);
@@ -304,14 +306,23 @@ pub fn summary(dir: &Path, m: &Manifest) -> Result<Value> {
 
 impl Recording {
     pub fn open(dir: PathBuf, manifest: Manifest) -> Result<Self> {
-        let mut events = vec![];
-        let truncated = scan(&dir.join("events.jsonl"), |row| events.push(row))?;
-        let cast_truncated = scan_cast(&dir, |_| {})?;
+        let (events, truncated_tail) = read_events(&dir)?;
         Ok(Self {
             dir,
             manifest,
             events,
-            truncated_tail: truncated || cast_truncated,
+            truncated_tail,
+        })
+    }
+
+    /// Read through an integration's confined file handles. Use the same source for report details.
+    pub fn from_files(dir: PathBuf, manifest: Manifest, files: &impl BundleFiles) -> Result<Self> {
+        let (events, truncated_tail) = read_events(files)?;
+        Ok(Self {
+            dir,
+            manifest,
+            events,
+            truncated_tail,
         })
     }
 
@@ -555,7 +566,16 @@ fn brief(e: &EventRecord) -> Value {
     json!({"seq":e.seq,"event_name":e.event_name,"severity":e.severity})
 }
 
-fn details(dir: &Path, e: &EventRecord) -> Result<Value> {
+fn read_events(dir: &(impl BundleFiles + ?Sized)) -> Result<(Vec<EventRecord>, bool)> {
+    let mut events = Vec::new();
+    let truncated = scan(dir.open_file(Path::new("events.jsonl"))?, |row| {
+        events.push(row)
+    })?;
+    let cast_truncated = scan_cast(dir, |_| {})?;
+    Ok((events, truncated || cast_truncated))
+}
+
+fn details(dir: &(impl BundleFiles + ?Sized), e: &EventRecord) -> Result<Value> {
     let mut row = serde_json::to_value(e)?;
     let snapshot_seq = e
         .attrs
@@ -597,6 +617,17 @@ fn format_row(value: &Value, json_mode: bool) -> String {
 /// Reserve space for event names before spending the remaining budget on detail.
 /// Measure the actual encoded output, including separators and the final newline.
 pub fn report(
+    recording: &Recording,
+    indices: &[usize],
+    tokens: usize,
+    json_mode: bool,
+) -> Result<String> {
+    report_from(&recording.dir, recording, indices, tokens, json_mode)
+}
+
+/// Format a report, opening its referenced snapshots and blobs through the supplied source.
+pub fn report_from(
+    source: &(impl BundleFiles + ?Sized),
     recording: &Recording,
     indices: &[usize],
     tokens: usize,
@@ -656,7 +687,7 @@ pub fn report(
     for (row, &index) in rows.iter_mut().zip(indices) {
         let event = &recording.events[index];
         let available = budget.saturating_sub(used) + row.len();
-        let mut detail = details(&recording.dir, event)?;
+        let mut detail = details(source, event)?;
         let mut line = format_row(&detail, json_mode);
         if line.len() > available
             && let Some(fields) = detail.as_object_mut()

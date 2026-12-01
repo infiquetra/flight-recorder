@@ -1,11 +1,11 @@
 use crate::{
-    FlightError, RedactedBlob,
+    BundleFiles, FlightError, RedactedBlob,
     bundle::{new_file, random_id},
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::Path,
 };
 
@@ -14,10 +14,21 @@ pub(crate) fn digest(bytes: &[u8]) -> String {
 }
 
 pub fn read(dir: &Path, id: &str) -> Result<Vec<u8>, FlightError> {
+    read_from(dir, Path::new(""), id)
+}
+
+pub(crate) fn read_from(
+    source: &(impl BundleFiles + ?Sized),
+    directory: &Path,
+    id: &str,
+) -> Result<Vec<u8>, FlightError> {
     if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(FlightError::Invalid("invalid blob digest"));
     }
-    let bytes = fs::read(dir.join(id))?;
+    let mut bytes = Vec::new();
+    source
+        .open_file(&directory.join(id))?
+        .read_to_end(&mut bytes)?;
     if digest(&bytes) != id {
         return Err(FlightError::Invalid("blob checksum mismatch"));
     }

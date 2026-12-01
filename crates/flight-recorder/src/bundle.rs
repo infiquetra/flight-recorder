@@ -2,10 +2,43 @@ use crate::{FlightError, RingPolicy, redact::redact_text};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
-    io,
-    path::Path,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Open existing regular files relative to a selected bundle. Servers can supply a
+/// directory handle that confines every open, including reads of nested attachments.
+pub trait BundleFiles {
+    fn open_file(&self, relative: &Path) -> io::Result<File>;
+}
+
+impl BundleFiles for Path {
+    fn open_file(&self, relative: &Path) -> io::Result<File> {
+        let mut path = self.to_owned();
+        let mut parts = relative.components().peekable();
+        while let Some(Component::Normal(name)) = parts.next() {
+            path.push(name);
+            let metadata = path.symlink_metadata()?;
+            if parts.peek().is_none() && metadata.is_file() {
+                return File::open(path);
+            }
+            if !metadata.is_dir() {
+                break;
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid bundle file",
+        ))
+    }
+}
+
+impl BundleFiles for PathBuf {
+    fn open_file(&self, relative: &Path) -> io::Result<File> {
+        self.as_path().open_file(relative)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,8 +178,10 @@ impl Manifest {
         }
     }
 
-    pub fn read(dir: &Path) -> Result<Self, FlightError> {
-        let data = fs::read(dir.join("manifest.json"))?;
+    pub fn read(dir: &(impl BundleFiles + ?Sized)) -> Result<Self, FlightError> {
+        let mut data = Vec::new();
+        dir.open_file(Path::new("manifest.json"))?
+            .read_to_end(&mut data)?;
         let manifest: Self = serde_json::from_slice(&data)
             .map_err(|_| FlightError::Invalid("invalid flight manifest"))?;
         if manifest.schema_version != 1 || !valid_id(&manifest.flight_id) {
