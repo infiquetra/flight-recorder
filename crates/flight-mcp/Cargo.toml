@@ -1,0 +1,22 @@
+[package]
+name = "flight-mcp"
+description = "Read-only Model Context Protocol server for Flight Bundles"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flight-recorder = { path = "../flight-recorder", version = "0.1.0" }
+flight-sql = { path = "../flight-sql", version = "0.1.0" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
