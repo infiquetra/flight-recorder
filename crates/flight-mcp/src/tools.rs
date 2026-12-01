@@ -227,10 +227,10 @@ fn sql(roots: &Roots, args: SqlArgs) -> Result<Value, ToolError> {
     } else {
         vec![roots.find(args.flight_id.as_deref())?]
     };
-    let recordings = bundles
+    let sources = bundles
         .into_iter()
-        .map(|bundle| bundle.recording().map(|(_, recording)| recording));
-    let mut index = FlightIndex::build(recordings, &roots.paths())?;
+        .map(|bundle| Ok((bundle.manifest, bundle.source)));
+    let mut index = FlightIndex::build(sources, &roots.paths())?;
     Ok(serde_json::to_value(index.query(&args.sql, options)?)?)
 }
 
