@@ -208,6 +208,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "flight-ffi"
+version = "0.1.0"
+dependencies = [
+ "flight-mcp",
+ "flight-recorder",
+ "flight-sql",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "flight-mcp"
 version = "0.1.0"
 dependencies = [

@@ -1,7 +1,7 @@
 use crate::{
     CastEvent, FlightMode, PinReason, ScreenSnapshot, blobs,
     bundle::now_ms,
-    redact::{redact_json_value, redact_text},
+    redact::{redact_json_value, redact_text, scan_for_secrets},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -39,7 +39,44 @@ pub struct Event {
     pub pin: Option<PinReason>,
 }
 
+pub const MAX_EVENT_NAME_BYTES: usize = 128;
+
+/// An event with an optional owned integration identifier, consumed by the redactor.
+pub struct EventInput {
+    pub event: Event,
+    dynamic_name: Option<Box<str>>,
+}
+
+impl From<Event> for EventInput {
+    fn from(event: Event) -> Self {
+        Self {
+            event,
+            dynamic_name: None,
+        }
+    }
+}
+
 impl Event {
+    /// Capture a transient integration identifier. This never registers a name
+    /// for structural export. Put user text in ordinary event fields.
+    pub fn try_dynamic(name: &str) -> Result<EventInput, crate::FlightError> {
+        let mut bytes = name.bytes();
+        if name.len() > MAX_EVENT_NAME_BYTES
+            || !bytes
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            || !bytes.all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+            || redact_text(name) != name
+            || !scan_for_secrets(name).is_empty()
+        {
+            return Err(crate::FlightError::Invalid("invalid event name"));
+        }
+        Ok(EventInput {
+            event: Self::new("unknown"),
+            dynamic_name: Some(name.into()),
+        })
+    }
+
     /// A lifecycle event whose acceptance pins the flight for inspection.
     pub fn trigger(reason: PinReason) -> Self {
         let (name, severity) = match reason {
@@ -118,6 +155,24 @@ pub struct RedactedEvent {
 }
 
 impl RedactedEvent {
+    /// Check the redacted payloads before enqueueing, without exposing mutable rows.
+    pub fn passes_secret_scan(&self) -> bool {
+        let clean = |text: &str| scan_for_secrets(text).is_empty();
+        serde_json::to_string(&self.record).is_ok_and(|row| clean(&row))
+            && self
+                .blobs
+                .iter()
+                .all(|b| std::str::from_utf8(b.as_bytes()).is_ok_and(clean))
+            && self
+                .snapshot
+                .as_ref()
+                .is_none_or(|s| serde_json::to_string(s).is_ok_and(|snapshot| clean(&snapshot)))
+            && match &self.cast {
+                Some(CastEvent::Output(s) | CastEvent::Marker(s)) => clean(s),
+                _ => true,
+            }
+    }
+
     pub(crate) fn for_writer(&mut self, mode: FlightMode) {
         if mode == FlightMode::Metadata {
             if self.mode == FlightMode::Full {
@@ -174,7 +229,11 @@ impl FlightRedactor {
     pub fn json_blob(value: &Value) -> RedactedBlob {
         RedactedBlob(redact_json_value(value).to_string().into_bytes())
     }
-    pub fn event(event: Event, mode: FlightMode) -> RedactedEvent {
+    pub fn event(input: impl Into<EventInput>, mode: FlightMode) -> RedactedEvent {
+        let EventInput {
+            event,
+            dynamic_name,
+        } = input.into();
         let full = mode == FlightMode::Full;
         let mut attrs = if full {
             redact_json_value(&event.attrs)
@@ -217,7 +276,7 @@ impl FlightRedactor {
                 ts_ms: event.ts_ms,
                 cause_seq: event.cause_seq,
                 span_id: event.span_id,
-                event_name: redact_text(event.event_name),
+                event_name: redact_text(dynamic_name.as_deref().unwrap_or(event.event_name)),
                 severity: event.severity,
                 attrs,
                 effects: values(&event.effects)
@@ -240,6 +299,58 @@ impl FlightRedactor {
             snapshot: None,
             cast: None,
         }
+    }
+}
+
+#[test]
+fn dynamic_names_are_owned_and_do_not_extend_structural_exports() {
+    for n in 0..256 {
+        let mut input = Event::try_dynamic(&format!("_step:{n}.run-1")).unwrap();
+        input.event.event_name = "mark";
+        let row = FlightRedactor::event(input, FlightMode::Full).record;
+        assert_eq!(row.event_name, format!("_step:{n}.run-1"));
+        assert_eq!(crate::ScrubAllowlist::core().event_name(&row), "unknown");
+    }
+    let legacy = Event {
+        event_name: "mark",
+        ..Event::new("other")
+    };
+    assert_eq!(
+        FlightRedactor::event(legacy, FlightMode::Metadata)
+            .record
+            .event_name,
+        "mark"
+    );
+    assert_eq!(
+        FlightRedactor::event(Event::new("mark"), FlightMode::Full)
+            .record
+            .event_name,
+        "mark"
+    );
+}
+
+#[test]
+fn dynamic_names_are_bounded_ascii_identifiers() {
+    for name in ["X", "_", &"x".repeat(128)] {
+        assert!(Event::try_dynamic(name).is_ok());
+    }
+    for name in [
+        "",
+        "0x",
+        ".x",
+        "a b",
+        "å",
+        "a\n",
+        "a\0",
+        "a\x7f",
+        &"x".repeat(129),
+        &format!("sk-{}", "x".repeat(24)),
+        &format!("token:{}", "z".repeat(16)),
+    ] {
+        assert!(matches!(
+            Event::try_dynamic(name),
+            Err(crate::FlightError::Invalid("invalid event name"))
+        ));
     }
 }
 

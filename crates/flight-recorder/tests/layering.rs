@@ -42,6 +42,10 @@ fn core_crate_has_zero_native_or_app_dependencies() {
                         | "egui"
                         | "winit"
                         | "web-sys"
+                        | "flight-ffi"
+                        | "bindgen"
+                        | "cbindgen"
+                        | "clang-sys"
                 ),
             "{line}"
         );
