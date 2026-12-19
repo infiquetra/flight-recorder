@@ -80,7 +80,17 @@ pub fn write_bundle(
     Ok(())
 }
 
-fn scrub_manifest(manifest: &Manifest) -> Value {
+/// Project a recording without reading the bundle directory or any attachment.
+pub fn scrub_recording(recording: &crate::query::Recording, list: &ScrubAllowlist) -> Value {
+    json!({
+        "manifest": scrub_manifest(&recording.manifest),
+        "events": recording.events.iter().map(|event| scrub_event(event, list)).collect::<Vec<_>>(),
+        "truncated_tail": recording.truncated_tail,
+    })
+}
+
+/// Structural metadata shared by archive writers and exporters.
+pub fn scrub_manifest(manifest: &Manifest) -> Value {
     json!({
         "schema_version": manifest.schema_version,
         "flight_id": crate::bundle::valid_id(&manifest.flight_id).then_some(&manifest.flight_id),
@@ -99,7 +109,8 @@ fn scrub_manifest(manifest: &Manifest) -> Value {
     })
 }
 
-fn scrub_event(event: &EventRecord, list: &ScrubAllowlist) -> Value {
+/// Retain structural fields and hash request identifiers for correlation.
+pub fn scrub_event(event: &EventRecord, list: &ScrubAllowlist) -> Value {
     let mut attrs = numbers(
         &event.attrs,
         &[
@@ -477,6 +488,50 @@ fn regular_file(path: &Path) -> Result<bool, FlightError> {
 mod tests {
     use super::*;
     use crate::{FlightConfig, Severity};
+
+    #[test]
+    fn recording_projection_matches_structural_archive_without_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut recording = crate::query::Recording {
+            dir: temp.path().join("absent"),
+            manifest: Manifest::new("a".repeat(32), &FlightConfig::default()),
+            events: vec![],
+            truncated_tail: true,
+        };
+        for (seq, name) in [(1, "unregistered"), (2, "screen.keyframe")] {
+            let mut input = crate::Event::new(name);
+            input.request_id = Some("same request".into());
+            input.attrs = json!({"snapshot_kind":"invalid","node_count":1,"note":"private"});
+            let mut row = crate::FlightRedactor::event(input, crate::FlightMode::Full).record;
+            row.seq = seq;
+            row.blob_refs.push("absent".into());
+            recording.events.push(row);
+        }
+        let list = ScrubAllowlist::core();
+        let mut output = Vec::new();
+        write_bundle(
+            &recording.dir,
+            &recording.manifest,
+            &recording.events,
+            true,
+            true,
+            &list,
+            &mut output,
+        )
+        .unwrap();
+        let mut archive: Value = serde_json::from_reader(GzDecoder::new(&output[..])).unwrap();
+        archive.as_object_mut().unwrap().remove("archive_version");
+        archive.as_object_mut().unwrap().remove("scrub_content");
+        let projection = scrub_recording(&recording, &list);
+        assert_eq!(projection, archive);
+        let events = &projection["events"];
+        assert_eq!(events[0]["event_name"], "unknown");
+        assert_eq!(events[1]["attrs"], json!({"node_count":1}));
+        assert_eq!(events[0]["request_id"], events[1]["request_id"]);
+        assert_eq!(events[0]["request_id"], blobs::digest(b"same request"));
+        assert_eq!(projection["truncated_tail"], true);
+        assert!(!recording.dir.exists());
+    }
 
     #[test]
     fn snapshot_exports_require_core_kinds_and_unsigned_counters() {

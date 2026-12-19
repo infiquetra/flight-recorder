@@ -1,0 +1,30 @@
+[package]
+name = "flight-exporters"
+description = "Opt-in export of scrubbed Flight Bundle recordings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+export-otlp = ["dep:ureq", "dep:rustls-pq-rustcrypto"]
+export-sentry = ["dep:ureq", "dep:rustls-pq-rustcrypto"]
+export-posthog = ["dep:ureq", "dep:rustls-pq-rustcrypto"]
+
+[dependencies]
+flight-recorder = { path = "../flight-recorder", version = "0.1.0" }
+# Verification parses and re-encodes the exact wire bytes, including fractional metrics.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+url.workspace = true
+ureq = { version = "=3.3.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls-pq-rustcrypto = { version = "=0.1.13", default-features = false, features = ["std", "tls12", "zeroize"], optional = true }
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
