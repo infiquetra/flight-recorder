@@ -366,5 +366,21 @@ fn structural_attrs(input: &Value) -> Value {
             out.insert(key.to_string(), value.into());
         }
     }
+    snapshot_attrs(input, &mut out);
     Value::Object(out)
+}
+
+pub(crate) const SNAPSHOT_KINDS: [&str; 4] = ["terminal_grid", "ax_tree", "dom_tree", "sim_state"];
+
+pub(crate) fn snapshot_attrs(input: &Value, out: &mut Map<String, Value>) {
+    if let Some(kind) = input.get("snapshot_kind").and_then(Value::as_str)
+        && SNAPSHOT_KINDS.contains(&kind)
+    {
+        out.insert("snapshot_kind".into(), kind.into());
+    }
+    for key in ["node_count", "tick"] {
+        if let Some(value) = input.get(key).and_then(Value::as_u64) {
+            out.insert(key.into(), value.into());
+        }
+    }
 }

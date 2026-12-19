@@ -14,6 +14,7 @@ workspace = true
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 flight-recorder = { path = "../flight-recorder", version = "0.1.0" }
+flight-snapshots = { path = "../flight-snapshots", version = "0.1.0" }
 flight-sql = { path = "../flight-sql", version = "0.1.0" }
 hex.workspace = true
 serde.workspace = true

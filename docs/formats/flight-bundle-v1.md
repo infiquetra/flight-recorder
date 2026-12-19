@@ -58,6 +58,78 @@ are `o` for output, `r` for resize, `m` for marker and `x` for exit. Both stream
 are uncompressed and append-only. After a process interruption, readers can consume
 complete lines before a partial final line. [Asciicast v3](https://docs.asciinema.org/manual/asciicast/v3/)
 
+## Structured snapshots
+
+Version 1 also supports structured `screen.keyframe` events. The existing
+`attrs` and `blob_refs` columns carry the link. A terminal grid may omit
+`attrs.snapshot_kind` or set it to `terminal_grid`. Its compressed screen file
+and fields stay unchanged.
+
+| `attrs.snapshot_kind` | Contents of each item |
+| --- | --- |
+| `ax_tree` | Accessibility node with a role, bounds and state flags |
+| `dom_tree` | Document Object Model node using the same tree representation |
+| `sim_state` | Simulation entry with `kind` set to `entity` or `metric`, a `key` and a redacted `value` |
+
+In Full mode each structured event references exactly one redacted JSON blob.
+Its name is the 64 lowercase hexadecimal digits of the SHA-256 digest of the
+stored bytes. No sequence number, clock time or flight identifier is added to
+the blob, so identical snapshots share one file. For example, a single button
+can produce this envelope.
+
+```json
+{"snapshot_kind":"ax_tree","node_count":1,"truncated":false,"omitted_nodes":0,"items":[{"parent":null,"role":"button","label":"Continue","bounds":[0,0,80,20],"flags":[]}]}
+```
+
+The event repeats `snapshot_kind` and `node_count` in `attrs`. Only simulation
+events also repeat `tick`. Metadata mode keeps those attributes and writes
+`"blob_refs":[]` without the attachment. A structural export omits the reference
+field entirely.
+
+The envelope holds at most 2,048 items and 1,048,576 encoded bytes. A root
+has depth 1 and the maximum depth is 64. Producers can choose smaller positive
+item and depth limits. `node_count` equals the length of `items`. Capture drops
+whole items, including descendants of skipped or protected nodes.
+`omitted_nodes` counts all excluded entries and `truncated` is true when that
+count is positive.
+
+Tree nodes use an absolute, zero-based `parent` index pointing to an earlier
+node, or null for a root. Bounds are left, top, width and height. Ordinary
+nodes may have a redacted `label`, `value` or `url`. URLs lose user information,
+queries and fragments. Hosts must mark masked, password, secure, secret and
+payment fields. The document adapter also checks password inputs and
+case-insensitive autocomplete tokens for passwords, one-time codes and card
+fields. Protected nodes retain only their position, role, bounds, known flags
+and optional character count in `value_len`.
+
+Simulation envelopes add unsigned `tick` and `frame` numbers and a `state_hash`.
+Redaction applies to the maps before conversion to items. Entities precede
+metrics, with keys sorted within each group. The state hash covers the compact
+JSON array of retained redacted items with object keys sorted recursively.
+The digest in the event covers the complete envelope.
+
+### Reading snapshots
+
+The Model Context Protocol tool `flight_get_snapshot` takes `flight_id` and
+`seq`. It checks the compressed terminal screen first. A terminal result has
+`flight_id`, `seq`, `cols`, `rows`, `reason`, `lines` and `truncated`, plus `styles`
+only when `include_styles` is true. A nonzero `offset` is invalid for a terminal.
+A corrupt screen is an error. Only a missing screen permits lookup through a
+unique committed event and its verified attachment.
+
+Structured results include `flight_id`, `seq`, `snapshot_kind`, `node_count`,
+`omitted_nodes`, `offset`, `next_offset`, `truncated` and `items`, plus `tick`,
+`frame` and `state_hash` for simulations. The zero-based item offset defaults to
+zero. Parent indices remain absolute. Pass `next_offset` to read the next page
+until it is null. A page is truncated if capture omitted items or another page
+exists. An offset equal to the retained count returns an empty page. A larger
+offset is invalid.
+
+`max_bytes` bounds the encoded result object, excluding the protocol wrapper
+and its text copy. It defaults to 65,536 and accepts 1 through 262,144. Each
+structured page returns the longest prefix of whole items that fits. The tool
+reports an argument error if the metadata or the next item cannot fit.
+
 ## Capture modes and redaction
 
 The writer accepts events and blobs prepared by the flight redactor. Producers supply

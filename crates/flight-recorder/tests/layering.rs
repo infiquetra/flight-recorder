@@ -36,6 +36,12 @@ fn core_crate_has_zero_native_or_app_dependencies() {
                         | "cc"
                         | "ratatui"
                         | "crossterm"
+                        | "flight-snapshots"
+                        | "accesskit"
+                        | "gpui"
+                        | "egui"
+                        | "winit"
+                        | "web-sys"
                 ),
             "{line}"
         );
