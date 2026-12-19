@@ -26,5 +26,13 @@ ureq = { version = "=3.3.0", default-features = false, features = ["rustls-no-pr
 rustls-pq-rustcrypto = { version = "=0.1.13", default-features = false, features = ["std", "tls12", "zeroize"], optional = true }
 
 [dev-dependencies]
+flight-ffi = { path = "../flight-ffi", version = "0.1.0" }
+flight-snapshots = { path = "../flight-snapshots", version = "0.1.0" }
+flight-sql = { path = "../flight-sql", version = "0.1.0" }
+flight-mcp = { path = "../flight-mcp", version = "0.1.0" }
 proptest.workspace = true
 tempfile.workspace = true
+
+[[test]]
+name = "end_to_end_wave2_combine"
+required-features = ["export-otlp", "export-sentry", "export-posthog"]

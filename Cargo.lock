@@ -492,7 +492,11 @@ dependencies = [
 name = "flight-exporters"
 version = "0.1.0"
 dependencies = [
+ "flight-ffi",
+ "flight-mcp",
  "flight-recorder",
+ "flight-snapshots",
+ "flight-sql",
  "proptest",
  "rustls-pq-rustcrypto",
  "serde_json",

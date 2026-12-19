@@ -132,9 +132,11 @@ reports an argument error if the metadata or the next item cannot fit.
 
 ## Capture modes and redaction
 
-The writer accepts events and blobs prepared by the flight redactor. Producers supply
-constant event, action and overlay names. They supply complete text fields or structured
-JSON for redaction before enqueueing. Secret-entry producers use `MaskedInputRecord`,
+The writer accepts events and blobs prepared by the flight redactor. Producers use
+integration identifiers for event names. The C interface accepts a validated name
+of up to 128 bytes. Supplying a name does not register it for structural export.
+Producers supply complete text fields or structured JSON for redaction before
+enqueueing. Secret-entry producers use `MaskedInputRecord`,
 which accepts only a character count. The caller knows which surface owns keyboard
 focus and must omit masked or incognito content from all screen and cast inputs.
 
@@ -187,6 +189,25 @@ event names, severity, timing, causal links, geometry and status fields. Equal
 request identifiers receive the same hash. The archive omits raw blobs, screen
 rows, terminal output and free-form error messages. Application integrations
 register their own structural vocabulary with `ScrubAllowlist`.
+
+The optional `flight-exporters` crate reads the same committed version 1 events.
+Enable `export-otlp` for OpenTelemetry Protocol logs and traces, `export-sentry`
+for transactions and pinned errors, or `export-posthog` for batch analytics.
+Each destination receives the flight identifier, causal links, hashed request
+identifiers, severity and pin reasons. After an interrupted recording, complete
+events remain available with `flight.truncated_tail` set to true.
+
+`ExportPrivacy::Structural` is the default. It uses the structural archive
+projection. `RedactedFull` adds event content after another redaction pass.
+Neither mode reads attachment files. Structured keyframes contribute their
+kind, retained count and simulation tick where applicable. The stored trees,
+simulation items and terminal screens stay local.
+
+Supply known recording secrets in `recording_secrets` for literal checks.
+Before connecting, the exporter checks all planned telemetry and ordinary
+headers for credentials. Destination credentials are allowed only in the
+OpenTelemetry `Authorization` header, the Sentry `X-Sentry-Auth` header or
+PostHog's top-level `api_key`. A failed privacy check cancels the entire send.
 
 `perfetto::trace` produces Chrome Trace JSON. Process names use the application
 name from the manifest. The same allowlist controls exported event names.
