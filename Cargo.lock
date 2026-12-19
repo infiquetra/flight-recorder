@@ -214,6 +214,7 @@ dependencies = [
  "cap-fs-ext",
  "cap-std",
  "flight-recorder",
+ "flight-snapshots",
  "flight-sql",
  "hex",
  "serde",
@@ -236,6 +237,16 @@ dependencies = [
  "tempfile",
  "thiserror",
  "url",
+]
+
+[[package]]
+name = "flight-snapshots"
+version = "0.1.0"
+dependencies = [
+ "flight-recorder",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

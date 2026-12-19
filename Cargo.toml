@@ -1,5 +1,11 @@
 [workspace]
-members = ["crates/flight-recorder", "crates/flight-sql", "crates/flight-mcp"]
+members = [
+    "crates/flight-recorder",
+    "crates/flight-sql",
+    "crates/flight-mcp",
+    "crates/flight-snapshots",
+]
+default-members = ["crates/flight-recorder", "crates/flight-sql", "crates/flight-mcp"]
 resolver = "3"
 
 [workspace.package]

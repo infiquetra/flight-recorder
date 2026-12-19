@@ -1,9 +1,10 @@
 use crate::confinement::{AccessError, Bundle, Roots, valid_hex};
 use flight_recorder::{
-    FlightError, ScreenSnapshot,
+    FlightError, FlightMode, ScreenSnapshot,
     query::{self, Anchor, Window},
     scrub,
 };
+use flight_snapshots::{MAX_SNAPSHOT_BYTES, SnapshotEnvelope, decode_snapshot};
 use flight_sql::{
     DEFAULT_MAX_BYTES, DEFAULT_ROW_LIMIT, FlightIndex, FlightSqlError, MAX_BYTES, MAX_ROW_LIMIT,
     QueryOptions,
@@ -91,6 +92,8 @@ struct SnapshotArgs {
     seq: u64,
     #[serde(default)]
     include_styles: bool,
+    #[serde(default)]
+    offset: usize,
     max_bytes: Option<usize>,
 }
 
@@ -255,9 +258,109 @@ fn snapshot(roots: &Roots, args: SnapshotArgs) -> Result<Value, ToolError> {
         "max_bytes must be between 1 and 262144",
     )?;
     let bundle = roots.find(Some(&args.flight_id))?;
-    let snapshot = scrub::read_snapshot(&bundle.source, args.seq)?
-        .ok_or(ToolError::Unavailable("snapshot not found"))?;
-    snapshot_page(&args, &snapshot, max_bytes)
+    if let Some(screen) = scrub::read_snapshot(&bundle.source, args.seq)? {
+        if args.offset != 0 {
+            return Err(ToolError::Arguments(
+                "offset requires a structured snapshot",
+            ));
+        }
+        return snapshot_page(&args, &screen, max_bytes);
+    }
+    let envelope = structured_snapshot(&bundle, args.seq)?;
+    structured_page(&args, envelope, max_bytes)
+}
+
+fn structured_snapshot(bundle: &Bundle, seq: u64) -> Result<SnapshotEnvelope, ToolError> {
+    const MISSING: ToolError = ToolError::Unavailable("snapshot not found");
+    const INVALID: ToolError = ToolError::Unavailable("invalid structured snapshot");
+    let mut found = None;
+    for batch in query::EventBatches::open(&bundle.source)? {
+        for event in batch.map_err(|_| INVALID)? {
+            if event.seq == seq && found.replace(event).is_some() {
+                return Err(INVALID);
+            }
+        }
+    }
+    let event = found.ok_or(MISSING)?;
+    let Some(kind) = event.attrs.get("snapshot_kind") else {
+        return Err(MISSING);
+    };
+    if kind == "terminal_grid"
+        || (bundle.manifest.mode == FlightMode::Metadata && event.blob_refs.is_empty())
+    {
+        return Err(MISSING);
+    }
+    let [digest] = event.blob_refs.as_slice() else {
+        return Err(INVALID);
+    };
+    if bundle.manifest.mode != FlightMode::Full
+        || event.event_name != "screen.keyframe"
+        || !matches!(kind.as_str(), Some("ax_tree" | "dom_tree" | "sim_state"))
+        || !valid_hex(digest, 64)
+        || digest.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return Err(INVALID);
+    }
+    let blob = scrub::read_blob_range(&bundle.source, digest, 0, MAX_SNAPSHOT_BYTES)
+        .map_err(|_| INVALID)?;
+    if blob.total_bytes > MAX_SNAPSHOT_BYTES as u64 {
+        return Err(INVALID);
+    }
+    let envelope = decode_snapshot(&blob.bytes).map_err(|_| INVALID)?;
+    if *kind != json!(envelope.snapshot_kind)
+        || event.attrs["node_count"] != envelope.node_count
+        || event.attrs.get("tick") != envelope.tick.map(Value::from).as_ref()
+    {
+        return Err(INVALID);
+    }
+    Ok(envelope)
+}
+
+fn structured_page(
+    args: &SnapshotArgs,
+    mut envelope: SnapshotEnvelope,
+    max_bytes: usize,
+) -> Result<Value, ToolError> {
+    const METADATA: ToolError = ToolError::Arguments("max_bytes cannot hold snapshot metadata");
+    const ITEM: ToolError = ToolError::Arguments("max_bytes cannot hold one snapshot item");
+    let items = std::mem::take(&mut envelope.items);
+    if args.offset > items.len() {
+        return Err(ToolError::Arguments("offset exceeds snapshot node count"));
+    }
+    let mut page = serde_json::to_value(&envelope)?;
+    page["flight_id"] = json!(args.flight_id);
+    page["seq"] = args.seq.into();
+    page["offset"] = args.offset.into();
+    let set_cursor = |page: &mut Value, end: usize| {
+        let more = end < items.len();
+        page["next_offset"] = json!(more.then_some(end));
+        page["truncated"] = (envelope.truncated || more).into();
+    };
+    set_cursor(&mut page, args.offset);
+    if serde_json::to_vec(&page)?.len() > max_bytes {
+        return Err(METADATA);
+    }
+    // Measure the empty array with each prospective cursor. Its digits, null
+    // and the final boolean can change the byte budget on the last item.
+    let mut end = args.offset;
+    let mut bytes = 0;
+    for item in &items[args.offset..] {
+        bytes += serde_json::to_vec(item)?.len() + usize::from(end != args.offset);
+        set_cursor(&mut page, end + 1);
+        if serde_json::to_vec(&page)?.len() + bytes > max_bytes {
+            set_cursor(&mut page, end);
+            break;
+        }
+        end += 1;
+    }
+    if end == args.offset && end < items.len() {
+        return Err(ITEM);
+    }
+    page["items"] = serde_json::to_value(&items[args.offset..end])?;
+    if serde_json::to_vec(&page)?.len() > max_bytes {
+        return Err(ITEM);
+    }
+    Ok(page)
 }
 
 fn snapshot_page(
@@ -361,8 +464,9 @@ pub(crate) fn definitions() -> Value {
             json!({"flight_id": {"type": "string", "anyOf": [{"pattern": ID_PATTERN}, {"const": "*"}]},
                 "sql": {"type": "string", "minLength": 1, "maxLength": 65536},
                 "limit": number(DEFAULT_ROW_LIMIT, MAX_ROW_LIMIT), "max_bytes": number(DEFAULT_MAX_BYTES, MAX_BYTES)}), &["sql"]),
-        tool("flight_get_snapshot", "Read screen lines for one event, optionally with cell styles. The byte limit includes the serialized result.",
+        tool("flight_get_snapshot", "Read terminal lines with optional styles or page through structured snapshot items by offset. The byte limit includes the serialized result.",
             json!({"flight_id": id, "seq": unsigned, "include_styles": {"type": "boolean", "default": false},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
                 "max_bytes": number(DEFAULT_MAX_BYTES, MAX_BYTES)}), &["flight_id", "seq"]),
         tool("flight_get_blob", "Read a byte range of a verified SHA-256 blob, returned as hexadecimal text.",
             json!({"flight_id": id, "digest": {"type": "string", "pattern": DIGEST_PATTERN},

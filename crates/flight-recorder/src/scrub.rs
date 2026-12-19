@@ -125,6 +125,10 @@ fn scrub_event(event: &EventRecord, list: &ScrubAllowlist) -> Value {
             "generation",
         ],
     );
+    crate::event::snapshot_attrs(&event.attrs, &mut attrs);
+    if allowed_value(attrs.get("snapshot_kind"), &list.snapshot_kinds).is_none() {
+        attrs.remove("snapshot_kind");
+    }
     if event.event_name == "wire.http.response"
         && let Some(status) = event.attrs.get("status").filter(|v| v.is_u64())
     {
@@ -247,6 +251,7 @@ fn allowed_value<'a>(value: Option<&'a Value>, allowed: &BTreeSet<String>) -> Op
 pub struct ScrubAllowlist {
     event_names: BTreeSet<String>,
     screen_reasons: BTreeSet<String>,
+    snapshot_kinds: BTreeSet<String>,
     overlays: BTreeSet<String>,
     actions: BTreeSet<String>,
     message_kinds: BTreeSet<String>,
@@ -281,6 +286,7 @@ impl ScrubAllowlist {
     vocabularies! {
         with_event_names => event_names,
         with_screen_reasons => screen_reasons,
+        with_snapshot_kinds => snapshot_kinds,
         with_overlays => overlays,
         with_actions => actions,
         with_message_kinds => message_kinds,
@@ -299,6 +305,7 @@ impl ScrubAllowlist {
     pub fn core() -> Self {
         Self::default()
             .with_event_names(EVENT_NAMES)
+            .with_snapshot_kinds(crate::event::SNAPSHOT_KINDS)
             .with_screen_reasons(["startup", "resize", "notice", "error", "mark"])
             .with_error_kinds(ERROR_KINDS)
             .with_roles(["foreground"])
@@ -470,6 +477,34 @@ fn regular_file(path: &Path) -> Result<bool, FlightError> {
 mod tests {
     use super::*;
     use crate::{FlightConfig, Severity};
+
+    #[test]
+    fn snapshot_exports_require_core_kinds_and_unsigned_counters() {
+        let mut input = crate::Event::new("screen.keyframe");
+        input.attrs =
+            json!({"snapshot_kind":"sim_state","tick":42,"node_count":3,"blob_refs":["fake"]});
+        let mut event = crate::FlightRedactor::event(input, crate::FlightMode::Full).record;
+        event.blob_refs.push("absent".into());
+        let mut list = ScrubAllowlist::default().with_snapshot_kinds(["private"]);
+        assert_eq!(
+            scrub_event(&event, &list)["attrs"],
+            json!({"tick":42,"node_count":3})
+        );
+        list.extend(&ScrubAllowlist::core());
+        for kind in crate::event::SNAPSHOT_KINDS {
+            event.attrs["snapshot_kind"] = kind.into();
+            let projected = scrub_event(&event, &list);
+            assert_eq!(
+                projected["attrs"],
+                json!({"snapshot_kind":kind,"tick":42,"node_count":3})
+            );
+            assert!(projected.get("blob_refs").is_none());
+        }
+        for value in [json!("1"), json!(-1), json!(1.5), json!({"text":1})] {
+            event.attrs = json!({"snapshot_kind":"private","tick":value,"node_count":value});
+            assert_eq!(scrub_event(&event, &list)["attrs"], json!({}));
+        }
+    }
 
     #[test]
     fn scrub_uses_exact_values_and_never_reads_content_attachments() {

@@ -2,6 +2,10 @@ use flight_recorder::{
     CellStyle, Event, FlightConfig, FlightMode, FlightRedactor, FlightWriter, ScreenSnapshot,
     Severity,
 };
+use flight_snapshots::{
+    AxTreeSnapshot, DomNode, DomTreeSnapshot, MAX_SNAPSHOT_BYTES, NodeRole, SimStateSnapshot,
+    SnapshotLimits, TreeNode,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -236,11 +240,28 @@ fn serves_readonly_tools_and_blocks_path_traversal() {
         let snapshot = server.call("flight_get_snapshot", json!({"flight_id":id, "seq":1}));
         assert_eq!(snapshot["lines"][0], "known screen");
         assert!(snapshot.get("styles").is_none());
+        assert_eq!(snapshot.as_object().unwrap().len(), 7);
+        for field in [
+            "flight_id",
+            "seq",
+            "cols",
+            "rows",
+            "reason",
+            "lines",
+            "truncated",
+        ] {
+            assert!(snapshot.get(field).is_some());
+        }
+        server.error(
+            "flight_get_snapshot",
+            json!({"flight_id":id, "seq":1, "offset":1}),
+        );
         let styled = server.call(
             "flight_get_snapshot",
             json!({"flight_id":id, "seq":1, "include_styles":true}),
         );
         assert_eq!(styled["styles"][0]["bold"], true);
+        assert_eq!(styled.as_object().unwrap().len(), 8);
         let bounded = server.call(
             "flight_get_snapshot",
             json!({"flight_id":id, "seq":1, "max_bytes":200}),
@@ -350,4 +371,255 @@ fn serves_readonly_tools_and_blocks_path_traversal() {
     let mut fallback = Probe::start(&mut fallback);
     assert_eq!(fallback.call("flight_list_bundles", json!({}))["total"], 2);
     fallback.finish();
+}
+
+fn snapshot_server(root: &Path) -> Probe {
+    Probe::start(
+        Command::new(env!("CARGO_BIN_EXE_flight-mcp"))
+            .arg("--flight-dir")
+            .arg(root),
+    )
+}
+
+#[test]
+fn structured_pages_fit_exactly_and_index_uses_existing_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let writer = FlightWriter::open(&root, FlightConfig::default());
+    let id = writer.id().unwrap();
+    let nodes = (0usize..12)
+        .map(|index| TreeNode {
+            parent: index.checked_sub(1),
+            role: NodeRole::Button,
+            label: Some(format!("é \"next\"\n{index}")),
+            ..TreeNode::default()
+        })
+        .collect();
+    let ax = AxTreeSnapshot { nodes };
+    let dom = DomTreeSnapshot {
+        nodes: vec![DomNode::default(); 3],
+    };
+    let sim = SimStateSnapshot {
+        tick: u64::MAX,
+        frame: 11,
+        entities: [("position".into(), json!([2, 5]))].into(),
+        metrics: [("speed".into(), json!(4))].into(),
+    };
+    let limits = SnapshotLimits::default();
+    writer
+        .enqueue(ax.into_event(FlightMode::Full, limits).unwrap())
+        .unwrap();
+    writer
+        .enqueue(
+            dom.into_event(
+                FlightMode::Full,
+                SnapshotLimits {
+                    max_nodes: 2,
+                    ..limits
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    writer
+        .enqueue(sim.into_event(FlightMode::Full, limits).unwrap())
+        .unwrap();
+    writer.finish(0).unwrap();
+    let mut server = snapshot_server(&root);
+    let tools = server.request("tools/list", json!({}));
+    assert_eq!(
+        tools["result"]["tools"][4]["inputSchema"]["properties"]["offset"],
+        json!({"type":"integer","minimum":0,"default":0})
+    );
+    let indexed = server.call(
+        "flight_query_sql",
+        json!({"flight_id":id,
+        "sql":"SELECT seq, event_name, attrs, blob_refs FROM events ORDER BY seq"}),
+    );
+    let name = "flight_get_snapshot";
+    for (i, kind) in ["ax_tree", "dom_tree", "sim_state"].into_iter().enumerate() {
+        let seq = i + 1;
+        let row = &indexed["rows"][i];
+        assert_eq!(row[0], seq);
+        assert_eq!(row[1], "screen.keyframe");
+        let attrs: Value = serde_json::from_str(row[2].as_str().unwrap()).unwrap();
+        let refs: Vec<String> = serde_json::from_str(row[3].as_str().unwrap()).unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].len(), 64);
+        let result = server.call(
+            name,
+            json!({"flight_id":id,"seq":seq,"include_styles":true}),
+        );
+        assert_eq!(result["snapshot_kind"], kind);
+        assert_eq!(result["snapshot_kind"], attrs["snapshot_kind"]);
+        assert_eq!(result["node_count"], attrs["node_count"]);
+        assert_eq!(result["offset"], 0);
+        assert_eq!(result["next_offset"], Value::Null);
+        assert!(result.get("styles").is_none());
+        assert_eq!(result["truncated"], kind == "dom_tree");
+        assert_eq!(result["omitted_nodes"], usize::from(kind == "dom_tree"));
+        if kind == "sim_state" {
+            assert_eq!(result["tick"], u64::MAX);
+            assert_eq!(result["frame"], 11);
+            assert_eq!(
+                result["state_hash"],
+                FlightRedactor::json_blob(&result["items"]).digest()
+            );
+        } else {
+            for field in ["tick", "frame", "state_hash"] {
+                assert!(result.get(field).is_none());
+            }
+        }
+        let size = serde_json::to_vec(&result).unwrap().len();
+        let exact = server.call(name, json!({"flight_id":id,"seq":seq,"max_bytes":size}));
+        assert_eq!(exact, result);
+        let shorter = server.call(name, json!({"flight_id":id,"seq":seq,"max_bytes":size-1}));
+        assert!(serde_json::to_vec(&shorter).unwrap().len() < size);
+        let end = result["items"].as_array().unwrap().len();
+        assert_eq!(shorter["next_offset"], end - 1);
+        assert_eq!(shorter["truncated"], true);
+        let last = server.call(name, json!({"flight_id":id,"seq":seq,"offset":end-1}));
+        assert_eq!(last["items"], json!([result["items"][end - 1]]));
+        assert_eq!(last["next_offset"], Value::Null);
+        assert_eq!(last["truncated"], result["truncated"]);
+        let empty = server.call(name, json!({"flight_id":id,"seq":seq,"offset":end}));
+        assert_eq!(empty["items"], json!([]));
+        assert_eq!(empty["next_offset"], Value::Null);
+        let bytes = empty.to_string().len();
+        let error = server.tool(
+            name,
+            json!({"flight_id":id,"seq":seq,"offset":end,"max_bytes":bytes-1}),
+        );
+        assert_eq!(
+            error["error"]["message"],
+            "max_bytes cannot hold snapshot metadata"
+        );
+        let mut one = result;
+        one["items"].as_array_mut().unwrap().truncate(1);
+        one["truncated"] = true.into();
+        one["next_offset"] = 1.into();
+        let budget = one.to_string().len();
+        assert_eq!(
+            server.call(name, json!({"flight_id":id,"seq":seq,"max_bytes":budget})),
+            one
+        );
+        let error = server.tool(name, json!({"flight_id":id,"seq":seq,"max_bytes":budget-1}));
+        assert_eq!(
+            error["error"]["message"],
+            "max_bytes cannot hold one snapshot item"
+        );
+        server.error(name, json!({"flight_id":id,"seq":seq,"offset":end+1}));
+    }
+    for extra in [
+        json!({"offset":-1}),
+        json!({"digest":"abc"}),
+        json!({"max_bytes":0}),
+        json!({"max_bytes":262145}),
+    ] {
+        let mut args = extra;
+        args["flight_id"] = id.into();
+        args["seq"] = 1.into();
+        server.error(name, args);
+    }
+    server.finish();
+}
+
+#[test]
+fn structured_reads_require_one_valid_committed_link_and_verified_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let writer = FlightWriter::open(&root, FlightConfig::default());
+    let dir = writer.path().unwrap();
+    let id = writer.id().unwrap();
+    let limits = SnapshotLimits::default();
+    let snapshot = AxTreeSnapshot {
+        nodes: vec![TreeNode::default()],
+    };
+    writer
+        .enqueue(
+            snapshot
+                .clone()
+                .into_event(FlightMode::Full, limits)
+                .unwrap(),
+        )
+        .unwrap();
+    writer.finish(0).unwrap();
+    let metadata = FlightWriter::open(
+        &root,
+        FlightConfig {
+            mode: FlightMode::Metadata,
+            ..FlightConfig::default()
+        },
+    );
+    metadata
+        .enqueue(snapshot.into_event(FlightMode::Metadata, limits).unwrap())
+        .unwrap();
+    metadata.finish(0).unwrap();
+    let mut server = snapshot_server(&root);
+    let name = "flight_get_snapshot";
+    let args = json!({"flight_id":id,"seq":1});
+    let error = |server: &mut Probe, args: &Value, message: &str| {
+        let reply = server.tool(name, args.clone());
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        assert_eq!(reply["result"]["content"][0]["text"], message);
+    };
+    error(
+        &mut server,
+        &json!({"flight_id":metadata.id().unwrap(),"seq":1}),
+        "snapshot not found",
+    );
+    error(
+        &mut server,
+        &json!({"flight_id":id,"seq":2}),
+        "snapshot not found",
+    );
+    let events = dir.join("events.jsonl");
+    let line = fs::read_to_string(&events).unwrap();
+    let row: Value = serde_json::from_str(&line).unwrap();
+    let digest = row["blob_refs"][0].as_str().unwrap();
+    let invalid = "invalid structured snapshot";
+    for (pointer, value) in [
+        ("/blob_refs", json!([digest, digest])),
+        ("/blob_refs", json!([])),
+        ("/blob_refs", json!(["../outside"])),
+        ("/blob_refs", json!(["A".repeat(64)])),
+        ("/attrs/node_count", json!(2)),
+        ("/attrs/snapshot_kind", json!("dom_tree")),
+        ("/event_name", json!("mark")),
+    ] {
+        let mut changed = row.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        fs::write(&events, format!("{changed}\n")).unwrap();
+        error(&mut server, &args, invalid);
+    }
+    let mut extra_tick = row.clone();
+    extra_tick["attrs"]["tick"] = json!(1);
+    fs::write(&events, format!("{extra_tick}\n")).unwrap();
+    error(&mut server, &args, invalid);
+    fs::write(&events, line.repeat(2)).unwrap();
+    error(&mut server, &args, invalid);
+    fs::write(&events, format!("{line}{}", line.trim_end())).unwrap();
+    assert_eq!(server.call(name, args.clone())["snapshot_kind"], "ax_tree");
+    let oversized = FlightRedactor::blob(&"x".repeat(MAX_SNAPSHOT_BYTES + 1));
+    let mut changed = row.clone();
+    let large_digest = flight_recorder::blobs::store(&dir.join("blobs"), &oversized).unwrap();
+    changed["blob_refs"] = json!([large_digest]);
+    fs::write(&events, format!("{changed}\n")).unwrap();
+    error(&mut server, &args, invalid);
+    fs::write(&events, line).unwrap();
+    let screen = dir.join("snapshots/1.json.gz");
+    fs::write(&screen, "corrupt").unwrap();
+    server.error(name, args.clone());
+    fs::remove_file(screen).unwrap();
+    let path = dir.join("blobs").join(digest);
+    fs::write(&path, "corrupt").unwrap();
+    error(&mut server, &args, invalid);
+    fs::remove_file(&path).unwrap();
+    error(&mut server, &args, invalid);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.join("events.jsonl"), path).unwrap();
+        error(&mut server, &args, invalid);
+    }
+    server.finish();
 }
