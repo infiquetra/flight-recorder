@@ -23,6 +23,8 @@ jobs:
           cargo test --locked -p flight-ffi
       - name: Verify core dependency isolation
         run: cargo test --locked -p flight-recorder --test layering
+      - name: Verify Talaria 0.9.5 compatibility
+        run: cargo test --locked -p flight-recorder --test v095_compat
       - name: Check each exporter and verify transport dependencies
         run: |
           set -eu
@@ -46,3 +48,5 @@ jobs:
           cargo test --locked --workspace --all-features
       - name: Scan public documentation and fixtures
         run: sh tools/release/doc-scan.sh .
+      - name: Check whitespace
+        run: git diff --check
