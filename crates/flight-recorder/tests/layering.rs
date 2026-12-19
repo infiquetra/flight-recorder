@@ -26,6 +26,8 @@ fn core_crate_has_zero_native_or_app_dependencies() {
         assert!(
             !name.starts_with("talaria-")
                 && !name.starts_with("hermes-")
+                && !name.starts_with("opentelemetry")
+                && !name.starts_with("sentry")
                 && !matches!(
                     name,
                     "flight-sql"
@@ -46,6 +48,28 @@ fn core_crate_has_zero_native_or_app_dependencies() {
                         | "bindgen"
                         | "cbindgen"
                         | "clang-sys"
+                        | "flight-exporters"
+                        | "reqwest"
+                        | "ureq"
+                        | "ureq-proto"
+                        | "hyper"
+                        | "http"
+                        | "http-body"
+                        | "tonic"
+                        | "tokio"
+                        | "rustls"
+                        | "rustls-pq-rustcrypto"
+                        | "rustls-webpki"
+                        | "rustls-pki-types"
+                        | "webpki-roots"
+                        | "native-tls"
+                        | "openssl"
+                        | "openssl-sys"
+                        | "curl"
+                        | "curl-sys"
+                        | "aws-lc-rs"
+                        | "aws-lc-sys"
+                        | "ring"
                 ),
             "{line}"
         );

@@ -23,5 +23,26 @@ jobs:
           cargo test --locked -p flight-ffi
       - name: Verify core dependency isolation
         run: cargo test --locked -p flight-recorder --test layering
+      - name: Check each exporter and verify transport dependencies
+        run: |
+          set -eu
+          cargo check --locked -p flight-exporters --no-default-features
+          for feature in export-otlp export-sentry export-posthog; do
+            cargo check --locked -p flight-exporters --no-default-features --features "$feature"
+          done
+          cargo test --locked -p flight-exporters --all-features
+          for target in host all; do
+            set --
+            if [ "$target" = all ]; then set -- --target all; fi
+            graph=$(cargo tree --locked -p flight-exporters --all-features -e normal,build --prefix none "$@")
+            printf '%s\n' "$graph" | awk '
+              $1 ~ /^(cc|openssl-sys|curl-sys|aws-lc-sys|aws-lc-rs|ring)$/ { print; bad=1 }
+              END { exit (NR == 0 || bad) }
+            '
+          done
+      - name: Lint and test all workspace features
+        run: |
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
       - name: Scan public documentation and fixtures
         run: sh tools/release/doc-scan.sh .
