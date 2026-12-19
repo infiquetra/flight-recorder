@@ -16,6 +16,11 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test workspace
         run: cargo test --locked --workspace
+      - name: Build and verify native bindings
+        run: |
+          cargo build --locked -p flight-ffi
+          cargo clippy --locked -p flight-ffi --all-targets -- -D warnings
+          cargo test --locked -p flight-ffi
       - name: Verify core dependency isolation
         run: cargo test --locked -p flight-recorder --test layering
       - name: Scan public documentation and fixtures

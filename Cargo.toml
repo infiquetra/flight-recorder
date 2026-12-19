@@ -4,6 +4,7 @@ members = [
     "crates/flight-sql",
     "crates/flight-mcp",
     "crates/flight-snapshots",
+    "crates/flight-ffi",
 ]
 default-members = ["crates/flight-recorder", "crates/flight-sql", "crates/flight-mcp"]
 resolver = "3"
