@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "flight-exporters"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flight-ffi",
  "flight-mcp",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "flight-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flight-mcp",
  "flight-recorder",
@@ -520,7 +520,7 @@ dependencies = [
 
 [[package]]
 name = "flight-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "flight-recorder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "flight-snapshots"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flight-recorder",
  "serde",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "flight-sql"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flight-recorder",
  "hex",

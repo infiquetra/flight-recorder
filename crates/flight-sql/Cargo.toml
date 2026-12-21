@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-flight-recorder = { path = "../flight-recorder", version = "0.1.0" }
+flight-recorder = { path = "../flight-recorder", version = "0.2.0" }
 hex.workspace = true
 rusqlite = { version = "0.41.1", features = ["bundled", "hooks", "limits"] }
 serde.workspace = true
