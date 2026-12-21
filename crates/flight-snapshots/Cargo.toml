@@ -11,7 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-flight-recorder = { path = "../flight-recorder", version = "0.1.0" }
+flight-recorder = { path = "../flight-recorder", version = "0.2.0" }
 serde.workspace = true
 # Re-reading fractional simulation values must reproduce the hashed JSON bytes.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
