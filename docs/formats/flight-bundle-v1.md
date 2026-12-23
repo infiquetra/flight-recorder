@@ -209,6 +209,57 @@ headers for credentials. Destination credentials are allowed only in the
 OpenTelemetry `Authorization` header, the Sentry `X-Sentry-Auth` header or
 PostHog's top-level `api_key`. A failed privacy check cancels the entire send.
 
+### OpenTelemetry options
+
+`otlp::export` sends logs and then traces, with no resource attributes.
+`otlp::export_with_options` takes an `otlp::Options` value that selects the
+signals and names the resource attributes. `OtlpSignals::TracesAndLogs` is the
+default. `OtlpSignals::TracesOnly` sends nothing to `/v1/logs` and suits a
+receiver that has no logs endpoint. Set the endpoint to the receiver's
+OpenTelemetry Protocol prefix, because the exporter appends `/v1/traces` and
+`/v1/logs`. A probe on 2026-12-22 sent an empty request to a Langfuse 4.35.0
+host. The traces path answered `{}` and the logs path answered with status 404.
+Populated requests are checked against a local replay of those responses.
+
+Each span and log record carries the flight identifier in lowercase as its
+`traceId`, as W3C Trace Context requires. The `flight.bundle_id` attribute
+holds the identifier in the recorded case, which is the spelling that the
+`flight_id` argument of the Model Context Protocol tools must match. An
+identifier made only of zeros is an invalid recording.
+
+Resource attributes are sent in sorted key order on both signals. These nine
+keys are accepted.
+
+| Key | Intended content |
+| --- | --- |
+| `service.name`, `service.version` | The producing application and its version |
+| `herdr.workspace_id`, `herdr.plan_id`, `herdr.seat` | The workspace, plan and seat that the flight belongs to |
+| `herdr.issue_ref` | An issue reference without a slash, such as `flight-recorder#12` |
+| `langfuse.session.id`, `langfuse.environment` | Langfuse grouping and environment |
+| `langfuse.tags` | A comma-separated list of tags |
+
+The exporter checks every attribute before it builds a request or opens a
+connection, including for a recording with no events. A failed check sends
+nothing, and the error never contains the key or the value.
+
+| Result | Cause |
+| --- | --- |
+| `InvalidConfig` | A key outside the table above, an empty value, a value longer than 1024 bytes, or an ASCII control character |
+| `RedactionViolation` | A forward slash, backslash, tilde, two consecutive periods, or a drive prefix (one letter and a colon) |
+| `RedactionViolation` | A private, loopback or link-local address, alone or inside a longer value. This covers the RFC 1918 ranges, `127.0.0.0/8` and `169.254.0.0/16` in dotted decimal form, and `::1`, `fc00::/7`, `fe80::/10` and IPv4-mapped forms of those IPv4 ranges |
+| `RedactionViolation` | A recognized secret pattern, a configured recording secret or the destination credential |
+
+Attributes are checked in sorted key order and the first failure is reported.
+For one attribute, the `InvalidConfig` rules are applied before the others.
+These checks do not recognize host names, other address ranges or other
+spellings of an address. The caller remains responsible for what it puts in an
+attribute. `Options` prints its values in debug output, so do not log it before
+an export has accepted it.
+
+Callers may export only recordings that belong to the Personal area. Recordings
+from the Job area must never be exported. The exporter cannot tell the two
+apart, so the caller has to enforce this boundary.
+
 `perfetto::trace` produces Chrome Trace JSON. Process names use the application
 name from the manifest. The same allowlist controls exported event names.
 
