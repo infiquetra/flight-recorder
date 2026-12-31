@@ -1,6 +1,11 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ['**']
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -10,6 +15,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan public documentation and fixtures
+        run: sh tools/release/doc-scan.sh .
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check workspace lints
@@ -46,7 +55,5 @@ jobs:
         run: |
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo test --locked --workspace --all-features
-      - name: Scan public documentation and fixtures
-        run: sh tools/release/doc-scan.sh .
       - name: Check whitespace
         run: git diff --check
